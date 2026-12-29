@@ -1,0 +1,412 @@
+name: Validate Skills
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate manifests, YAML frontmatter, MCP tools, attribution, and security hygiene
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import stat
+          import subprocess
+          import sys
+          import urllib.parse
+
+          root = pathlib.Path(".").resolve()
+          errors = []
+
+          def parse_yaml_strict(text, label):
+              proc = subprocess.run(
+                  ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(STDIN.read))"],
+                  input=text,
+                  capture_output=True,
+                  text=True,
+              )
+              if proc.returncode != 0:
+                  errors.append(f"Invalid YAML in {label}: {proc.stderr.strip()}")
+                  return None
+              try:
+                  return json.loads(proc.stdout)
+              except json.JSONDecodeError as exc:
+                  errors.append(f"YAML-to-JSON conversion failed for {label}: {exc}")
+                  return None
+
+          # 0. Reject symlinks anywhere in repository (outside .git)
+          for item in root.rglob("*"):
+              if ".git" in item.parts:
+                  continue
+              if item.is_symlink():
+                  errors.append(f"Symlink not allowed in repository: {item.relative_to(root)}")
+
+          # 1. Discover actual skill directories and enforce regular Markdown-only under skills/
+          skills_root = root / "skills"
+          actual_skill_names = set()
+          skill_dirs = []
+          if not skills_root.is_dir():
+              errors.append("Missing skills/ directory")
+          else:
+              for entry in sorted(skills_root.iterdir()):
+                  if entry.is_dir():
+                      skill_dirs.append(entry)
+                      actual_skill_names.add(entry.name)
+                  elif entry.is_file():
+                      errors.append(f"Unexpected file directly under skills/: {entry.relative_to(root)}")
+              for item in sorted(skills_root.rglob("*")):
+                  if item.is_dir():
+                      continue
+                  rel = item.relative_to(root)
+                  if item.is_symlink() or not item.is_file():
+                      errors.append(f"Only regular files allowed under skills/: {rel}")
+                      continue
+                  if item.suffix.lower() != ".md":
+                      errors.append(f"Only Markdown (.md) files allowed under skills/: {rel}")
+                  st = item.lstat()
+                  if st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
+                      errors.append(f"Executable bit not allowed under skills/: {rel}")
+                  raw = item.read_bytes()
+                  if b"\x00" in raw:
+                      errors.append(f"Binary NUL byte found under skills/: {rel}")
+                      continue
+                  try:
+                      decoded = raw.decode("utf-8")
+                  except UnicodeDecodeError:
+                      errors.append(f"Non-UTF-8 file found under skills/: {rel}")
+                      continue
+                  if decoded.startswith("#!"):
+                      errors.append(f"Shebang script header not allowed under skills/: {rel}")
+
+          # 2. Validate .claude-plugin/plugin.json and .claude-plugin/marketplace.json independently
+          skill_rel_re = re.compile(r"^\./skills/[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+          def resolve_skill_paths(skill_list, manifest_label):
+              seen_raw = set()
+              seen_targets = set()
+              resolved_names = set()
+              for rel in skill_list:
+                  if not isinstance(rel, str) or not rel.strip():
+                      errors.append(f"Invalid skill path entry in {manifest_label}: {rel!r}")
+                      continue
+                  if not skill_rel_re.match(rel):
+                      errors.append(f"Skill path must strictly match './skills/<dir>' in {manifest_label}: {rel}")
+                      continue
+                  if rel in seen_raw:
+                      errors.append(f"Duplicate skill path in {manifest_label}: {rel}")
+                      continue
+                  seen_raw.add(rel)
+                  target = (root / rel).resolve()
+                  if target in seen_targets:
+                      errors.append(f"Duplicate normalized skill path in {manifest_label}: {rel}")
+                      continue
+                  seen_targets.add(target)
+                  try:
+                      target.relative_to(skills_root)
+                  except ValueError:
+                      errors.append(f"Skill path escapes skills/ in {manifest_label}: {rel}")
+                      continue
+                  if target.parent != skills_root or not (target / "SKILL.md").is_file():
+                      errors.append(f"Declared skill missing SKILL.md in {manifest_label}: {rel}")
+                      continue
+                  resolved_names.add(target.name)
+              return resolved_names
+
+          plugin_json_path = root / ".claude-plugin" / "plugin.json"
+          if not plugin_json_path.is_file():
+              errors.append("Missing .claude-plugin/plugin.json")
+          else:
+              try:
+                  pdata = json.loads(plugin_json_path.read_text(encoding="utf-8"))
+              except json.JSONDecodeError as exc:
+                  errors.append(f"Invalid JSON in .claude-plugin/plugin.json: {exc}")
+                  pdata = None
+              else:
+                  if not isinstance(pdata, dict):
+                      errors.append(f".claude-plugin/plugin.json root must be a JSON object, got {type(pdata).__name__}")
+                      pdata = None
+              if isinstance(pdata, dict):
+                  if not isinstance(pdata.get("skills"), list) or not pdata["skills"]:
+                      errors.append(".claude-plugin/plugin.json must declare a non-empty skills array")
+                  else:
+                      plugin_names = resolve_skill_paths(pdata["skills"], ".claude-plugin/plugin.json")
+                      if plugin_names != actual_skill_names:
+                          errors.append(
+                              f".claude-plugin/plugin.json skills {sorted(plugin_names)} != actual skills/ {sorted(actual_skill_names)}"
+                          )
+
+          marketplace_json_path = root / ".claude-plugin" / "marketplace.json"
+          if not marketplace_json_path.is_file():
+              errors.append("Missing .claude-plugin/marketplace.json")
+          else:
+              try:
+                  mdata = json.loads(marketplace_json_path.read_text(encoding="utf-8"))
+              except json.JSONDecodeError as exc:
+                  errors.append(f"Invalid JSON in .claude-plugin/marketplace.json: {exc}")
+                  mdata = None
+              else:
+                  if not isinstance(mdata, dict):
+                      errors.append(f".claude-plugin/marketplace.json root must be a JSON object, got {type(mdata).__name__}")
+                      mdata = None
+              if isinstance(mdata, dict):
+                  meta = mdata.get("metadata")
+                  if isinstance(meta, dict) and "homepage" in meta:
+                      errors.append(".claude-plugin/marketplace.json must not include unsupported metadata.homepage")
+                  plugins = mdata.get("plugins")
+                  if not isinstance(plugins, list) or not plugins:
+                      errors.append(".claude-plugin/marketplace.json must declare a non-empty plugins array")
+                  else:
+                      marketplace_names = set()
+                      for idx, plugin in enumerate(plugins):
+                          label = f".claude-plugin/marketplace.json plugins[{idx}]"
+                          if not isinstance(plugin, dict):
+                              errors.append(f"Invalid plugin entry in {label}")
+                              continue
+                          source = plugin.get("source")
+                          if source != "./":
+                              errors.append(f"Plugin source must be './' in {label}, got {source!r}")
+                          if not isinstance(plugin.get("skills"), list) or not plugin["skills"]:
+                              errors.append(f"Missing skills array in {label}")
+                          else:
+                              names = resolve_skill_paths(plugin["skills"], label)
+                              overlap = marketplace_names & names
+                              if overlap:
+                                  errors.append(f"Duplicate skill across marketplace plugins: {sorted(overlap)}")
+                              marketplace_names |= names
+                      if marketplace_names != actual_skill_names:
+                          errors.append(
+                              f".claude-plugin/marketplace.json skills {sorted(marketplace_names)} != actual skills/ {sorted(actual_skill_names)}"
+                          )
+
+          # 3. Validate every SKILL.md YAML frontmatter using real YAML parser
+          name_re = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+          for skill_dir in skill_dirs:
+              skill_md = skill_dir / "SKILL.md"
+              rel_md = skill_md.relative_to(root)
+              if not skill_md.is_file():
+                  errors.append(f"Missing SKILL.md in {skill_dir.relative_to(root)}")
+                  continue
+              text = skill_md.read_text(encoding="utf-8")
+              match = re.match(r"^---\n(.*?)\n---\n", text, flags=re.DOTALL)
+              if not match:
+                  errors.append(f"Missing or malformed YAML frontmatter in {rel_md}")
+                  continue
+              fm = parse_yaml_strict(match.group(1), str(rel_md))
+              if not isinstance(fm, dict):
+                  errors.append(f"Frontmatter must be a YAML mapping in {rel_md}")
+                  continue
+              fm_name = fm.get("name")
+              fm_desc = fm.get("description")
+              if not isinstance(fm_name, str) or not (1 <= len(fm_name) <= 64) or not name_re.match(fm_name) or fm_name != skill_dir.name:
+                  errors.append(f"Invalid frontmatter name {fm_name!r} (expected folder {skill_dir.name!r}, 1-64 chars) in {rel_md}")
+              if not isinstance(fm_desc, str) or not (1 <= len(fm_desc.strip()) <= 1024):
+                  errors.append(f"Frontmatter description must be a string of 1-1024 chars in {rel_md}")
+              if "When NOT to Use" not in text:
+                  errors.append(f"Missing 'When NOT to Use' section in {rel_md}")
+              if "untrusted data" not in text.lower():
+                  errors.append(f"Missing untrusted data security instruction in {rel_md}")
+
+          # 4. Verified production MCP tool allowlist
+          allowed_mcp_tools = {
+              # Public MCP (4)
+              "reelflock_templates_search",
+              "reelflock_tiktok_shop_profit_and_video_cost",
+              "reelflock_tiktok_video_preview",
+              "reelflock_workspace_link",
+              # Workspace OAuth MCP context & plans (6)
+              "reelflock_context",
+              "reelflock_plan_prepare",
+              "reelflock_plan_get",
+              "reelflock_plan_confirm",
+              "reelflock_plan_revise",
+              "reelflock_plan_reject",
+              # Workspace OAuth MCP prepare operations (8)
+              "reelflock_prepare_images_create",
+              "reelflock_prepare_videos_create",
+              "reelflock_prepare_matrix_create",
+              "reelflock_prepare_remix_create",
+              "reelflock_prepare_scripts_extractions_create",
+              "reelflock_prepare_elements_create",
+              "reelflock_prepare_references_parse",
+              "reelflock_prepare_publishing_request",
+              # Workspace OAuth MCP discovery, monitoring & billing reads
+              "reelflock_products_list",
+              "reelflock_products_get",
+              "reelflock_products_images_list",
+              "reelflock_assets_list",
+              "reelflock_assets_get",
+              "reelflock_assets_preview",
+              "reelflock_handles_list",
+              "reelflock_handles_get",
+              "reelflock_accounts_list",
+              "reelflock_models_videos_list",
+              "reelflock_models_images_list",
+              "reelflock_references_get",
+              "reelflock_matrix_get",
+              "reelflock_matrix_list",
+              "reelflock_tasks_get",
+              "reelflock_tasks_list",
+              "reelflock_elements_get",
+              "reelflock_videos_get",
+              "reelflock_videos_list",
+              "reelflock_images_get",
+              "reelflock_scripts_list",
+              "reelflock_scripts_extractions_get",
+              "reelflock_review_get",
+              "reelflock_billing_balance_get",
+              "reelflock_billing_subscription_get",
+              # Workspace OAuth MCP uploads (12)
+              "reelflock_uploads_images_browser",
+              "reelflock_uploads_images_create",
+              "reelflock_uploads_images_signPart",
+              "reelflock_uploads_images_complete",
+              "reelflock_uploads_images_get",
+              "reelflock_uploads_images_cancel",
+              "reelflock_uploads_videos_browser",
+              "reelflock_uploads_videos_create",
+              "reelflock_uploads_videos_signPart",
+              "reelflock_uploads_videos_complete",
+              "reelflock_uploads_videos_get",
+              "reelflock_uploads_videos_cancel",
+          }
+          allowed_reelflock_response_fields = {
+              "reelflock_production_estimate",
+          }
+
+          # 5. Content hygiene, attribution rules, tool allowlist, and leak prevention
+          valid_tool_slug = re.compile(r"^[a-z0-9][a-z0-9-]{0,59}$")
+          valid_cta_pos = {"tool_result", "hero_form", "final_cta", "inline"}
+          pii_re = re.compile(
+              r"[^\s/@]+@[^\s/@]+|(?:email|e-mail|phone|mobile|telephone|first[_ -]?name|last[_ -]?name|full[_ -]?name|address|password|token|session|code)\s*[:=]",
+              re.IGNORECASE,
+          )
+          cjk_re = re.compile(r"[\u4e00-\u9fff]")
+          pipe_shell_re = re.compile(r"(?:curl|wget)[^\n|]{0,120}\|\s*(?:ba)?sh\b", re.IGNORECASE)
+          # Fictional sentinel only in public CI; confidential client/vendor blocklist checks run privately before release.
+          sentinel_terms = ["EXAMPLE_PRIVATE_CLIENT_DO_NOT_SHIP"]
+          leak_re = re.compile("|".join(re.escape(w) for w in sentinel_terms), re.IGNORECASE)
+          tool_token_re = re.compile(r"\breelflock_[A-Za-z0-9_]+\b")
+          catalog_count_re = re.compile(
+              r"\b(?:[1-9]\d{1,3})\+?\s+(?:(?:public|approved|curated|verified|video|tiktok|shop|ecommerce)\s+)*templates\b",
+              re.IGNORECASE,
+          )
+          sub_price_re = re.compile(
+              r"\$\d{1,4}(?:\.\d{2})?\s*(?:/|\bper\s+)\s*(?:mo|month|yr|year)\b",
+              re.IGNORECASE,
+          )
+          guarantee_re = re.compile(
+              r"\bguarantee(?:s|d)?\s+(?:sales|roas|views|revenue|profit|exemption|compliance)\b",
+              re.IGNORECASE,
+          )
+          zero_credit_re = re.compile(
+              r"\b(?:0|zero)[- ]credit(?:s)?\s+(?:free|generation|video|render)\b",
+              re.IGNORECASE,
+          )
+          negation_re = re.compile(
+              r"\b(?:never|no|not|cannot|can't|doesn't|does\s+not|do\s+not|don't|without|avoid|forbid|prohibit|refuse)\b",
+              re.IGNORECASE,
+          )
+          sentence_split_re = re.compile(r"[.!?;,—–:]+")
+
+          def find_positive_matches(text, pattern):
+              hits = []
+              for line in text.splitlines():
+                  for clause in sentence_split_re.split(line):
+                      for m in pattern.finditer(clause):
+                          prefix = clause[:m.start()]
+                          if not negation_re.search(prefix):
+                              hits.append(m.group(0))
+              return hits
+          url_re = re.compile(r"https://reelflock\.com/[^\s)\]>\"'`]+")
+
+          scanned_files = sorted(
+              p for p in root.rglob("*")
+              if p.is_file()
+              and ".git" not in p.parts
+              and p.name != "validate-skills.yml"
+              and p.suffix.lower() in {".md", ".json", ".yml", ".yaml", ""}
+          )
+
+          for path in scanned_files:
+              rel = path.relative_to(root)
+              content = path.read_text(encoding="utf-8")
+              if cjk_re.search(content):
+                  errors.append(f"Non-English CJK characters found in {rel}")
+              if pipe_shell_re.search(content):
+                  errors.append(f"Piped shell download pattern found in {rel}")
+              if path.name != "CONTRIBUTING.md" and leak_re.search(content):
+                  errors.append(f"Disallowed private sentinel term found in {rel}")
+              if re.search(r"\b89\+", content):
+                  errors.append(f"Hardcoded tool count '89+' found in {rel}")
+              if catalog_count_re.search(content):
+                  errors.append(f"Hardcoded template catalog count found in {rel}: {catalog_count_re.findall(content)}")
+              if sub_price_re.search(content):
+                  errors.append(f"Hardcoded subscription price found in {rel}: {sub_price_re.findall(content)}")
+              if path.name != "scenarios.md":
+                  g_hits = find_positive_matches(content, guarantee_re)
+                  if g_hits:
+                      errors.append(f"Unqualified guarantee claim found in {rel}: {g_hits}")
+                  z_hits = find_positive_matches(content, zero_credit_re)
+                  if z_hits:
+                      errors.append(f"Misleading zero-credit claim found in {rel}: {z_hits}")
+              for token in sorted(set(tool_token_re.findall(content))):
+                  if token not in allowed_mcp_tools and token not in allowed_reelflock_response_fields:
+                      errors.append(f"Unverified MCP tool name '{token}' in {rel}")
+              for raw_url in url_re.findall(content):
+                  parsed = urllib.parse.urlparse(raw_url.rstrip(".,;:"))
+                  qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                  attr_keys = {"from_tool", "cta_pos", "utm_source", "utm_medium", "utm_campaign"}
+                  present_attr = attr_keys & set(qs.keys())
+                  if present_attr:
+                      for key in sorted(present_attr):
+                          if len(qs[key]) != 1:
+                              errors.append(f"Duplicate attribution query key '{key}' in {rel}: {raw_url}")
+                      from_vals = qs.get("from_tool", [])
+                      cta_vals = qs.get("cta_pos", [])
+                      if len(from_vals) != 1 or len(cta_vals) != 1:
+                          errors.append(f"Attributed URL must pair unique from_tool and cta_pos in {rel}: {raw_url}")
+                          continue
+                      ft = from_vals[0]
+                      cp = cta_vals[0]
+                      if not valid_tool_slug.match(ft) or "_" in ft or len(re.findall(r"\d", ft)) >= 7 or pii_re.search(ft):
+                          errors.append(f"Invalid from_tool slug '{ft}' in {rel}: {raw_url}")
+                      if cp not in valid_cta_pos:
+                          errors.append(f"Invalid cta_pos '{cp}' in {rel}: {raw_url}")
+
+          # Also verify workflow YAML itself has no CJK
+          wf_self = root / ".github" / "workflows" / "validate-skills.yml"
+          if wf_self.is_file():
+              wf_text = wf_self.read_text(encoding="utf-8")
+              if cjk_re.search(wf_text):
+                  errors.append("Non-English CJK characters found in .github/workflows/validate-skills.yml")
+              parse_yaml_strict(wf_text, ".github/workflows/validate-skills.yml")
+
+          if errors:
+              print("Validation FAILED:")
+              for err in errors:
+                  print(f" - {err}")
+              sys.exit(1)
+
+          print(f"Validation PASSED: {len(skill_dirs)} skills and {len(scanned_files)} content files scanned.")
+          PY
+
+      - name: Run strict Claude plugin manifest validation (when Claude CLI is available)
+        run: |
+          if command -v claude >/dev/null 2>&1; then
+            claude plugin validate .claude-plugin/plugin.json --strict
+            claude plugin validate .claude-plugin/marketplace.json --strict
+          else
+            echo "claude CLI not installed on runner; structural manifest parity already enforced above."
+          fi

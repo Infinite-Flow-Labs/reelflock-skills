@@ -1,0 +1,39 @@
+{
+  "name": "reelflock-skills",
+  "owner": {
+    "name": "Infinite Flow Labs",
+    "url": "https://reelflock.com"
+  },
+  "metadata": {
+    "description": "MIT-licensed TikTok Shop agent skills for AI coding and marketing workflows: four-track viral video breakdown, viral remix, element replacement with US policy and QA checklists, profit margin & break-even ROAS calculator, and storyboard templates.",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "reelflock-skills",
+      "description": "Five offline-ready TikTok Shop video skills for Claude Code, Cursor, and Codex covering viral video breakdown, viral remix, element replacement, profit & break-even ROAS math, and video storyboard templates, with optional ReelFlock Public MCP and Workspace OAuth MCP support.",
+      "version": "1.0.0",
+      "source": "./",
+      "category": "marketing",
+      "tags": [
+        "tiktok-shop",
+        "tiktok-shop-agent-skills",
+        "ecommerce-video",
+        "viral-breakdown",
+        "viral-remix",
+        "element-replace",
+        "profit-margin",
+        "break-even-roas",
+        "video-templates",
+        "mcp"
+      ],
+      "skills": [
+        "./skills/tiktok-viral-breakdown",
+        "./skills/tiktok-viral-remix",
+        "./skills/tiktok-element-replace",
+        "./skills/tiktok-shop-profit-margin",
+        "./skills/tiktok-shop-video-templates"
+      ]
+    }
+  ]
+}
